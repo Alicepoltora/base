@@ -159,7 +159,7 @@ where
             while let Some(message) = mailbox.recv().await {
                 match message {
                     ActorMessage::BestPayload { payload } => {
-                        flashblocks_state.on_flashblock_received(payload);
+                        flashblocks_state.on_flashblock_received(payload).await;
                     }
                 }
             }

@@ -1,6 +1,6 @@
 //! Traits for the Flashblocks module.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, TxHash, U256};
@@ -17,7 +17,10 @@ use crate::PendingBlocks;
 /// Trait for receiving flashblock updates.
 pub trait FlashblocksReceiver {
     /// Called when a new flashblock is received.
-    fn on_flashblock_received(&self, flashblock: Flashblock);
+    fn on_flashblock_received(
+        &self,
+        flashblock: Flashblock,
+    ) -> impl Future<Output = ()> + Send + '_;
 }
 
 /// Core API for accessing flashblock state and data.

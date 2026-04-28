@@ -1,6 +1,6 @@
 //! Flashblocks state management.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use alloy_consensus::Header;
 use arc_swap::{ArcSwapOption, Guard};
@@ -24,29 +24,42 @@ use crate::{
 // Buffer 4s of flashblocks for flashblock_sender
 const BUFFER_SIZE: usize = 20;
 
+// Unified bounded processing queue. Producers apply backpressure on saturation
+// instead of dropping sequence-sensitive state updates.
+const FLASHBLOCK_QUEUE_CAPACITY: usize = 1024;
+
+// Emit a warning at this cadence while preserving the state update and continuing to wait for queue
+// capacity.
+const QUEUE_BACKPRESSURE_WARNING_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Manages the pending flashblock state and processes incoming updates.
 #[derive(Debug)]
 pub struct FlashblocksState {
     pending_blocks: Arc<ArcSwapOption<PendingBlocks>>,
-    queue: mpsc::UnboundedSender<StateUpdate>,
-    rx: Arc<Mutex<mpsc::UnboundedReceiver<StateUpdate>>>,
+    queue: mpsc::Sender<StateUpdate>,
+    rx: Arc<Mutex<mpsc::Receiver<StateUpdate>>>,
     flashblock_sender: Sender<Arc<PendingBlocks>>,
     max_pending_blocks_depth: u64,
 }
 
 impl FlashblocksState {
+    /// Returns the bounded state-update queue capacity.
+    pub const fn queue_capacity() -> usize {
+        FLASHBLOCK_QUEUE_CAPACITY
+    }
+
     /// Creates a new flashblocks state manager.
     ///
     /// The state is created without a client. Call [`start`](Self::start) with a client
     /// to spawn the state processor after the node is launched.
     pub fn new(max_pending_blocks_depth: u64) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel::<StateUpdate>();
+        let (queue, rx) = mpsc::channel::<StateUpdate>(FLASHBLOCK_QUEUE_CAPACITY);
         let pending_blocks: Arc<ArcSwapOption<PendingBlocks>> = Arc::new(ArcSwapOption::new(None));
         let (flashblock_sender, _) = broadcast::channel(BUFFER_SIZE);
 
         Self {
             pending_blocks,
-            queue: tx,
+            queue,
             rx: Arc::new(Mutex::new(rx)),
             flashblock_sender,
             max_pending_blocks_depth,
@@ -78,33 +91,73 @@ impl FlashblocksState {
         });
     }
 
-    /// Handles a canonical block being received.
-    pub fn on_canonical_block_received(&self, block: RecoveredBlock<BaseBlock>) {
+    /// Handles a canonical block by waiting for queue capacity instead of dropping it.
+    ///
+    /// This can backpressure the canonical subscription task when processing falls behind. That
+    /// coupling is intentional: canonical updates are lossless, sequence-sensitive inputs to
+    /// pending-state reconciliation.
+    pub async fn on_canonical_block_received(&self, block: RecoveredBlock<BaseBlock>) {
         let block_number = block.number;
-        match self.queue.send(StateUpdate::Canonical(block)) {
-            Ok(_) => {
-                info!(message = "added canonical block to processing queue", block_number)
-            }
-            Err(e) => {
-                error!(message = "could not add canonical block to processing queue", block_number, error = %e);
+        let mut update = StateUpdate::Canonical(block);
+
+        loop {
+            match self.queue.send_timeout(update, QUEUE_BACKPRESSURE_WARNING_INTERVAL).await {
+                Ok(_) => {
+                    info!(message = "added canonical block to processing queue", block_number);
+                    break;
+                }
+                Err(mpsc::error::SendTimeoutError::Timeout(returned_update)) => {
+                    warn!(
+                        message = "waiting for state processing queue capacity",
+                        block_number,
+                        capacity = FLASHBLOCK_QUEUE_CAPACITY,
+                    );
+                    update = returned_update;
+                }
+                Err(mpsc::error::SendTimeoutError::Closed(_)) => {
+                    error!(
+                        message =
+                            "could not add canonical block to processing queue: receiver closed",
+                        block_number,
+                    );
+                    break;
+                }
             }
         }
     }
 }
 
 impl FlashblocksReceiver for FlashblocksState {
-    fn on_flashblock_received(&self, flashblock: Flashblock) {
+    async fn on_flashblock_received(&self, flashblock: Flashblock) {
         let flashblock_index = flashblock.index;
         let block_number = flashblock.metadata.block_number;
-        match self.queue.send(StateUpdate::Flashblock(flashblock)) {
-            Ok(_) => {
-                debug!(
-                    message = "added flashblock to processing queue",
-                    block_number, flashblock_index,
-                );
-            }
-            Err(e) => {
-                error!(message = "could not add flashblock to processing queue", block_number, flashblock_index, error = %e);
+        let mut update = StateUpdate::Flashblock(flashblock);
+
+        loop {
+            match self.queue.send_timeout(update, QUEUE_BACKPRESSURE_WARNING_INTERVAL).await {
+                Ok(_) => {
+                    debug!(
+                        message = "added flashblock to processing queue",
+                        block_number, flashblock_index,
+                    );
+                    break;
+                }
+                Err(mpsc::error::SendTimeoutError::Timeout(returned_update)) => {
+                    warn!(
+                        message = "waiting for state processing queue capacity",
+                        block_number,
+                        flashblock_index,
+                        capacity = FLASHBLOCK_QUEUE_CAPACITY,
+                    );
+                    update = returned_update;
+                }
+                Err(mpsc::error::SendTimeoutError::Closed(_)) => {
+                    error!(
+                        message = "could not add flashblock to processing queue: receiver closed",
+                        block_number, flashblock_index,
+                    );
+                    break;
+                }
             }
         }
     }

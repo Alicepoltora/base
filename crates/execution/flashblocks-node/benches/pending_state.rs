@@ -118,10 +118,10 @@ fn pending_state_benches(c: &mut Criterion) {
 async fn build_pending_state(input: BenchInput) {
     let state = FlashblocksState::new(5);
     state.start(input.provider);
-    state.on_canonical_block_received(input.canonical_block);
+    state.on_canonical_block_received(input.canonical_block).await;
 
     for flashblock in input.flashblocks {
-        state.on_flashblock_received(flashblock);
+        state.on_flashblock_received(flashblock).await;
     }
 
     wait_for_pending_state(&state, input.target_block, input.last_index).await;

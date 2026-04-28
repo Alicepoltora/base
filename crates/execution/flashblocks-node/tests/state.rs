@@ -1,8 +1,12 @@
 //! Integration tests that stress Flashblocks state handling.
 
+use std::time::Duration;
+
 use alloy_network::BlockResponse;
 use alloy_primitives::U256;
-use base_flashblocks::{FlashblocksAPI, PendingBlocksAPI};
+use alloy_rpc_types_engine::PayloadId;
+use base_common_flashblocks::{ExecutionPayloadFlashblockDeltaV1, Flashblock, Metadata};
+use base_flashblocks::{FlashblocksAPI, FlashblocksReceiver, FlashblocksState, PendingBlocksAPI};
 use base_flashblocks_node::test_harness::{FlashblockBuilder, FlashblocksBuilderTestHarness};
 use base_test_utils::Account;
 use reth_provider::{AccountReader, StateProviderFactory};
@@ -765,4 +769,35 @@ async fn test_progress_canonical_blocks_without_flashblocks() {
     assert_eq!(block_two.number, 2);
     assert_eq!(block_two.transaction_count(), 3);
     assert!(test.flashblocks.get_pending_blocks().get_block(true).is_none());
+}
+
+#[tokio::test]
+async fn flashblock_queue_applies_backpressure_when_capacity_exceeded() {
+    let state = FlashblocksState::new(5);
+    let queue_capacity = FlashblocksState::queue_capacity();
+
+    for index in 0..queue_capacity as u64 {
+        state.on_flashblock_received(test_flashblock(index)).await;
+    }
+
+    let result = tokio::time::timeout(
+        Duration::from_millis(50),
+        state.on_flashblock_received(test_flashblock(queue_capacity as u64)),
+    )
+    .await;
+
+    assert!(
+        result.is_err(),
+        "expected sending beyond queue capacity to wait for capacity instead of dropping"
+    );
+}
+
+fn test_flashblock(index: u64) -> Flashblock {
+    Flashblock {
+        payload_id: PayloadId::default(),
+        index,
+        base: None,
+        diff: ExecutionPayloadFlashblockDeltaV1::default(),
+        metadata: Metadata { block_number: 1 },
+    }
 }
