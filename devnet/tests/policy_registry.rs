@@ -46,6 +46,20 @@ async fn read_is_authorized(
         .wrap_err("Failed to decode isAuthorized")
 }
 
+async fn read_policy_exists(
+    client: &B20PrecompileClient<'_>,
+    policy_id: u64,
+) -> Result<bool> {
+    let out = client
+        .call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::policyExistsCall { policyId: policy_id },
+        )
+        .await?;
+    IPolicyRegistry::policyExistsCall::abi_decode_returns(out.as_ref())
+        .wrap_err("Failed to decode policyExists")
+}
+
 async fn read_policy_admin(client: &B20PrecompileClient<'_>, policy_id: u64) -> Result<Address> {
     let out = client
         .call(
@@ -95,7 +109,7 @@ async fn test_policy_registry_policy_exists() -> Result<()> {
     Ok(())
 }
 
-// --- new lifecycle tests ---
+// --- lifecycle tests ---
 
 /// Creates an ALLOWLIST policy, adds a member via `updateAllowlist`, and checks `isAuthorized`.
 ///
@@ -196,6 +210,249 @@ async fn test_create_blocklist_policy_and_block() -> Result<()> {
     assert!(
         read_is_authorized(&client, policy_id, non_blocked).await?,
         "non-blocked account should be authorized on blocklist policy",
+    );
+
+    Ok(())
+}
+
+/// Creates an ALLOWLIST policy with pre-populated members via `createPolicyWithAccounts`.
+///
+/// Verifies that pre-seeded members are authorized and non-members are not, without
+/// a separate `updateAllowlist` call.
+#[tokio::test]
+async fn test_create_policy_with_accounts() -> Result<()> {
+    let (_devnet, provider) = common::start_beryl_devnet().await?;
+    let admin = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_5.private_key).wrap_err("admin key")?;
+    let pre_seeded = ANVIL_ACCOUNT_7.address;
+    let non_member = ANVIL_ACCOUNT_8.address;
+    common::wait_for_balance(&provider, admin.address()).await?;
+
+    let client = B20PrecompileClient::new(&provider, &admin, common::L2_CHAIN_ID)
+        .with_receipt_timeout(common::TX_RECEIPT_TIMEOUT);
+
+    let policy_id = predict_policy_id(
+        &client,
+        admin.address(),
+        IPolicyRegistry::PolicyType::ALLOWLIST,
+    )
+    .await?;
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::createPolicyWithAccountsCall {
+                admin: admin.address(),
+                policyType: IPolicyRegistry::PolicyType::ALLOWLIST,
+                accounts: vec![pre_seeded],
+            },
+            "createPolicyWithAccounts(ALLOWLIST, [pre_seeded])",
+        )
+        .await?;
+
+    assert!(
+        read_is_authorized(&client, policy_id, pre_seeded).await?,
+        "pre-seeded member should be authorized immediately after createPolicyWithAccounts",
+    );
+    assert!(
+        !read_is_authorized(&client, policy_id, non_member).await?,
+        "non-seeded account should not be authorized",
+    );
+
+    Ok(())
+}
+
+/// Adds then removes a member from an ALLOWLIST policy via `updateAllowlist`.
+///
+/// Verifies that authorization follows the membership state: authorized after add,
+/// not authorized after remove.
+#[tokio::test]
+async fn test_update_allowlist_remove_member() -> Result<()> {
+    let (_devnet, provider) = common::start_beryl_devnet().await?;
+    let admin = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_5.private_key).wrap_err("admin key")?;
+    let member = ANVIL_ACCOUNT_7.address;
+    common::wait_for_balance(&provider, admin.address()).await?;
+
+    let client = B20PrecompileClient::new(&provider, &admin, common::L2_CHAIN_ID)
+        .with_receipt_timeout(common::TX_RECEIPT_TIMEOUT);
+
+    let policy_id =
+        predict_policy_id(&client, admin.address(), IPolicyRegistry::PolicyType::ALLOWLIST).await?;
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::createPolicyCall {
+                admin: admin.address(),
+                policyType: IPolicyRegistry::PolicyType::ALLOWLIST,
+            },
+            "createPolicy(ALLOWLIST)",
+        )
+        .await?;
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::updateAllowlistCall {
+                policyId: policy_id,
+                allowed: true,
+                accounts: vec![member],
+            },
+            "updateAllowlist(add)",
+        )
+        .await?;
+
+    assert!(
+        read_is_authorized(&client, policy_id, member).await?,
+        "member should be authorized after add",
+    );
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::updateAllowlistCall {
+                policyId: policy_id,
+                allowed: false,
+                accounts: vec![member],
+            },
+            "updateAllowlist(remove)",
+        )
+        .await?;
+
+    assert!(
+        !read_is_authorized(&client, policy_id, member).await?,
+        "member should not be authorized after remove",
+    );
+
+    Ok(())
+}
+
+/// Blocks then unblocks an account on a BLOCKLIST policy via `updateBlocklist`.
+///
+/// Verifies that authorization follows the block state: not authorized after block,
+/// authorized again after unblock.
+#[tokio::test]
+async fn test_update_blocklist_remove_member() -> Result<()> {
+    let (_devnet, provider) = common::start_beryl_devnet().await?;
+    let admin = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_5.private_key).wrap_err("admin key")?;
+    let account = ANVIL_ACCOUNT_7.address;
+    common::wait_for_balance(&provider, admin.address()).await?;
+
+    let client = B20PrecompileClient::new(&provider, &admin, common::L2_CHAIN_ID)
+        .with_receipt_timeout(common::TX_RECEIPT_TIMEOUT);
+
+    let policy_id =
+        predict_policy_id(&client, admin.address(), IPolicyRegistry::PolicyType::BLOCKLIST).await?;
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::createPolicyCall {
+                admin: admin.address(),
+                policyType: IPolicyRegistry::PolicyType::BLOCKLIST,
+            },
+            "createPolicy(BLOCKLIST)",
+        )
+        .await?;
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::updateBlocklistCall {
+                policyId: policy_id,
+                blocked: true,
+                accounts: vec![account],
+            },
+            "updateBlocklist(block)",
+        )
+        .await?;
+
+    assert!(
+        !read_is_authorized(&client, policy_id, account).await?,
+        "account should not be authorized after block",
+    );
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::updateBlocklistCall {
+                policyId: policy_id,
+                blocked: false,
+                accounts: vec![account],
+            },
+            "updateBlocklist(unblock)",
+        )
+        .await?;
+
+    assert!(
+        read_is_authorized(&client, policy_id, account).await?,
+        "account should be authorized again after unblock",
+    );
+
+    Ok(())
+}
+
+/// Stages then cancels an admin transfer by calling `stageUpdateAdmin` with `address(0)`.
+///
+/// Verifies that the pending slot is cleared and the original admin is unchanged.
+#[tokio::test]
+async fn test_cancel_staged_admin_transfer() -> Result<()> {
+    let (_devnet, provider) = common::start_beryl_devnet().await?;
+    let admin = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_5.private_key).wrap_err("admin key")?;
+    let nominee = ANVIL_ACCOUNT_6.address;
+    common::wait_for_balance(&provider, admin.address()).await?;
+
+    let client = B20PrecompileClient::new(&provider, &admin, common::L2_CHAIN_ID)
+        .with_receipt_timeout(common::TX_RECEIPT_TIMEOUT);
+
+    let policy_id =
+        predict_policy_id(&client, admin.address(), IPolicyRegistry::PolicyType::ALLOWLIST).await?;
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::createPolicyCall {
+                admin: admin.address(),
+                policyType: IPolicyRegistry::PolicyType::ALLOWLIST,
+            },
+            "createPolicy(ALLOWLIST)",
+        )
+        .await?;
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::stageUpdateAdminCall { policyId: policy_id, newAdmin: nominee },
+            "stageUpdateAdmin(nominee)",
+        )
+        .await?;
+
+    assert_eq!(
+        read_pending_policy_admin(&client, policy_id).await?,
+        nominee,
+        "pendingPolicyAdmin should be nominee after staging",
+    );
+
+    // Cancel by staging address(0).
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::stageUpdateAdminCall {
+                policyId: policy_id,
+                newAdmin: Address::ZERO,
+            },
+            "stageUpdateAdmin(address(0)) to cancel",
+        )
+        .await?;
+
+    assert_eq!(
+        read_pending_policy_admin(&client, policy_id).await?,
+        Address::ZERO,
+        "pendingPolicyAdmin should be cleared after cancellation",
+    );
+    assert_eq!(
+        read_policy_admin(&client, policy_id).await?,
+        admin.address(),
+        "policyAdmin should still be the original admin after cancellation",
     );
 
     Ok(())
@@ -315,6 +572,176 @@ async fn test_renounce_admin() -> Result<()> {
         Address::ZERO,
         "policyAdmin should be zero address after renounceAdmin",
     );
+
+    Ok(())
+}
+
+/// Verifies `policyExists` returns true for a user-created policy and false for an unknown ID.
+///
+/// Complements the built-in sentinel check in `test_policy_registry_policy_exists`.
+#[tokio::test]
+async fn test_policy_exists_for_created_policy() -> Result<()> {
+    let (_devnet, provider) = common::start_beryl_devnet().await?;
+    let admin = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_5.private_key).wrap_err("admin key")?;
+    common::wait_for_balance(&provider, admin.address()).await?;
+
+    let client = B20PrecompileClient::new(&provider, &admin, common::L2_CHAIN_ID)
+        .with_receipt_timeout(common::TX_RECEIPT_TIMEOUT);
+
+    let policy_id =
+        predict_policy_id(&client, admin.address(), IPolicyRegistry::PolicyType::ALLOWLIST).await?;
+
+    assert!(
+        !read_policy_exists(&client, policy_id).await?,
+        "policyExists should return false before the policy is created",
+    );
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::createPolicyCall {
+                admin: admin.address(),
+                policyType: IPolicyRegistry::PolicyType::ALLOWLIST,
+            },
+            "createPolicy(ALLOWLIST)",
+        )
+        .await?;
+
+    assert!(
+        read_policy_exists(&client, policy_id).await?,
+        "policyExists should return true after createPolicy",
+    );
+
+    Ok(())
+}
+
+/// Verifies `isAuthorized` on the built-in ALWAYS_ALLOW policy returns true for any account.
+#[tokio::test]
+async fn test_builtin_always_allow_policy() -> Result<()> {
+    let (_devnet, provider) = common::start_beryl_devnet().await?;
+    let caller = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_5.private_key).wrap_err("key")?;
+    common::wait_for_balance(&provider, caller.address()).await?;
+
+    let client = B20PrecompileClient::new(&provider, &caller, common::L2_CHAIN_ID)
+        .with_receipt_timeout(common::TX_RECEIPT_TIMEOUT);
+
+    let always_allow_id = PolicyRegistryStorage::ALWAYS_ALLOW_ID;
+    assert!(
+        read_is_authorized(&client, always_allow_id, ANVIL_ACCOUNT_7.address).await?,
+        "ALWAYS_ALLOW_ID should authorize any account",
+    );
+    assert!(
+        read_is_authorized(&client, always_allow_id, ANVIL_ACCOUNT_8.address).await?,
+        "ALWAYS_ALLOW_ID should authorize any account",
+    );
+
+    Ok(())
+}
+
+/// Verifies `isAuthorized` on the built-in ALWAYS_BLOCK policy returns false for any account.
+#[tokio::test]
+async fn test_builtin_always_block_policy() -> Result<()> {
+    let (_devnet, provider) = common::start_beryl_devnet().await?;
+    let caller = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_5.private_key).wrap_err("key")?;
+    common::wait_for_balance(&provider, caller.address()).await?;
+
+    let client = B20PrecompileClient::new(&provider, &caller, common::L2_CHAIN_ID)
+        .with_receipt_timeout(common::TX_RECEIPT_TIMEOUT);
+
+    let always_block_id = PolicyRegistryStorage::ALWAYS_BLOCK_ID;
+    assert!(
+        !read_is_authorized(&client, always_block_id, ANVIL_ACCOUNT_7.address).await?,
+        "ALWAYS_BLOCK_ID should not authorize any account",
+    );
+    assert!(
+        !read_is_authorized(&client, always_block_id, ANVIL_ACCOUNT_8.address).await?,
+        "ALWAYS_BLOCK_ID should not authorize any account",
+    );
+
+    Ok(())
+}
+
+/// Verifies that `updateAllowlist` and `updateBlocklist` accept multiple accounts in one call.
+///
+/// Uses a three-account batch to confirm the precompile applies bulk membership updates
+/// atomically: all three are authorized (or not) after a single transaction.
+#[tokio::test]
+async fn test_batch_membership_update() -> Result<()> {
+    let (_devnet, provider) = common::start_beryl_devnet().await?;
+    let admin = PrivateKeySigner::from_bytes(&ANVIL_ACCOUNT_5.private_key).wrap_err("admin key")?;
+    let batch = vec![ANVIL_ACCOUNT_6.address, ANVIL_ACCOUNT_7.address, ANVIL_ACCOUNT_8.address];
+    common::wait_for_balance(&provider, admin.address()).await?;
+
+    let client = B20PrecompileClient::new(&provider, &admin, common::L2_CHAIN_ID)
+        .with_receipt_timeout(common::TX_RECEIPT_TIMEOUT);
+
+    // -- ALLOWLIST batch --
+    let allowlist_id =
+        predict_policy_id(&client, admin.address(), IPolicyRegistry::PolicyType::ALLOWLIST).await?;
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::createPolicyCall {
+                admin: admin.address(),
+                policyType: IPolicyRegistry::PolicyType::ALLOWLIST,
+            },
+            "createPolicy(ALLOWLIST)",
+        )
+        .await?;
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::updateAllowlistCall {
+                policyId: allowlist_id,
+                allowed: true,
+                accounts: batch.clone(),
+            },
+            "updateAllowlist(batch add 3)",
+        )
+        .await?;
+
+    for &addr in &batch {
+        assert!(
+            read_is_authorized(&client, allowlist_id, addr).await?,
+            "all batch members should be authorized after bulk updateAllowlist",
+        );
+    }
+
+    // -- BLOCKLIST batch --
+    let blocklist_id =
+        predict_policy_id(&client, admin.address(), IPolicyRegistry::PolicyType::BLOCKLIST).await?;
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::createPolicyCall {
+                admin: admin.address(),
+                policyType: IPolicyRegistry::PolicyType::BLOCKLIST,
+            },
+            "createPolicy(BLOCKLIST)",
+        )
+        .await?;
+
+    client
+        .send_call(
+            PolicyRegistryStorage::ADDRESS,
+            IPolicyRegistry::updateBlocklistCall {
+                policyId: blocklist_id,
+                blocked: true,
+                accounts: batch.clone(),
+            },
+            "updateBlocklist(batch block 3)",
+        )
+        .await?;
+
+    for &addr in &batch {
+        assert!(
+            !read_is_authorized(&client, blocklist_id, addr).await?,
+            "all batch members should be blocked after bulk updateBlocklist",
+        );
+    }
 
     Ok(())
 }
