@@ -36,7 +36,7 @@ use crate::{
 
 /// Messages consumed by the state processor.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum StateUpdate {
     /// A canonical block from the chain.
     Canonical(RecoveredBlock<BaseBlock>),
@@ -45,7 +45,7 @@ pub enum StateUpdate {
 }
 
 /// Processes flashblocks and canonical blocks to keep pending state updated.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct StateProcessor<Client> {
     rx: Arc<Mutex<Receiver<StateUpdate>>>,
     pending_blocks: Arc<ArcSwapOption<PendingBlocks>>,
