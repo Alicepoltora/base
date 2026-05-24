@@ -1,6 +1,9 @@
 //! Flashblocks state management.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use alloy_consensus::Header;
 use arc_swap::{ArcSwapOption, Guard};
@@ -18,6 +21,7 @@ use tokio::sync::{
 
 use crate::{
     FlashblocksAPI, FlashblocksReceiver, PendingBlocks,
+    metrics::Metrics,
     processor::{StateProcessor, StateUpdate},
 };
 
@@ -31,6 +35,9 @@ const FLASHBLOCK_QUEUE_CAPACITY: usize = 1024;
 // Emit a warning at this cadence while preserving the state update and continuing to wait for queue
 // capacity.
 const QUEUE_BACKPRESSURE_WARNING_INTERVAL: Duration = Duration::from_secs(5);
+
+const CANONICAL_QUEUE_UPDATE_KIND: &str = "canonical";
+const FLASHBLOCK_QUEUE_UPDATE_KIND: &str = "flashblock";
 
 /// Manages the pending flashblock state and processes incoming updates.
 #[derive(Debug)]
@@ -99,14 +106,23 @@ impl FlashblocksState {
     pub async fn on_canonical_block_received(&self, block: RecoveredBlock<BaseBlock>) {
         let block_number = block.number;
         let mut update = StateUpdate::Canonical(block);
+        let mut backpressure_start = None;
 
         loop {
             match self.queue.send_timeout(update, QUEUE_BACKPRESSURE_WARNING_INTERVAL).await {
                 Ok(_) => {
+                    Self::record_backpressure_duration(
+                        CANONICAL_QUEUE_UPDATE_KIND,
+                        backpressure_start,
+                    );
                     info!(message = "added canonical block to processing queue", block_number);
                     break;
                 }
                 Err(mpsc::error::SendTimeoutError::Timeout(returned_update)) => {
+                    Self::start_backpressure_timer(
+                        CANONICAL_QUEUE_UPDATE_KIND,
+                        &mut backpressure_start,
+                    );
                     warn!(
                         message = "waiting for state processing queue capacity",
                         block_number,
@@ -115,6 +131,10 @@ impl FlashblocksState {
                     update = returned_update;
                 }
                 Err(mpsc::error::SendTimeoutError::Closed(_)) => {
+                    Self::record_backpressure_duration(
+                        CANONICAL_QUEUE_UPDATE_KIND,
+                        backpressure_start,
+                    );
                     error!(
                         message =
                             "could not add canonical block to processing queue: receiver closed",
@@ -125,6 +145,19 @@ impl FlashblocksState {
             }
         }
     }
+
+    fn start_backpressure_timer(kind: &'static str, backpressure_start: &mut Option<Instant>) {
+        if backpressure_start.is_none() {
+            Metrics::state_queue_backpressure_total(kind).increment(1);
+            *backpressure_start = Some(Instant::now());
+        }
+    }
+
+    fn record_backpressure_duration(kind: &'static str, backpressure_start: Option<Instant>) {
+        if let Some(start) = backpressure_start {
+            Metrics::state_queue_backpressure_duration(kind).record(start.elapsed());
+        }
+    }
 }
 
 impl FlashblocksReceiver for FlashblocksState {
@@ -132,10 +165,15 @@ impl FlashblocksReceiver for FlashblocksState {
         let flashblock_index = flashblock.index;
         let block_number = flashblock.metadata.block_number;
         let mut update = StateUpdate::Flashblock(flashblock);
+        let mut backpressure_start = None;
 
         loop {
             match self.queue.send_timeout(update, QUEUE_BACKPRESSURE_WARNING_INTERVAL).await {
                 Ok(_) => {
+                    Self::record_backpressure_duration(
+                        FLASHBLOCK_QUEUE_UPDATE_KIND,
+                        backpressure_start,
+                    );
                     debug!(
                         message = "added flashblock to processing queue",
                         block_number, flashblock_index,
@@ -143,6 +181,10 @@ impl FlashblocksReceiver for FlashblocksState {
                     break;
                 }
                 Err(mpsc::error::SendTimeoutError::Timeout(returned_update)) => {
+                    Self::start_backpressure_timer(
+                        FLASHBLOCK_QUEUE_UPDATE_KIND,
+                        &mut backpressure_start,
+                    );
                     warn!(
                         message = "waiting for state processing queue capacity",
                         block_number,
@@ -152,6 +194,10 @@ impl FlashblocksReceiver for FlashblocksState {
                     update = returned_update;
                 }
                 Err(mpsc::error::SendTimeoutError::Closed(_)) => {
+                    Self::record_backpressure_duration(
+                        FLASHBLOCK_QUEUE_UPDATE_KIND,
+                        backpressure_start,
+                    );
                     error!(
                         message = "could not add flashblock to processing queue: receiver closed",
                         block_number, flashblock_index,

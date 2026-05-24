@@ -56,4 +56,10 @@ base_metrics::define_metrics! {
     pending_blocks_flashblocks_count: gauge,
     #[describe("Number of active flashblock broadcast subscribers")]
     broadcast_receiver_count: gauge,
+    #[describe("Number of state updates that waited for processing queue capacity")]
+    #[label(update_kind)]
+    state_queue_backpressure_total: counter,
+    #[describe("Time state updates spent waiting for processing queue capacity")]
+    #[label(update_kind)]
+    state_queue_backpressure_duration: histogram,
 }
