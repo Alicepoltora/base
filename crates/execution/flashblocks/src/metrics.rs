@@ -50,8 +50,8 @@ base_metrics::define_metrics! {
     pending_blocks_total_transactions: gauge,
     #[describe("Number of unique accounts in pending blocks bundle state")]
     pending_blocks_bundle_state_accounts: gauge,
-    #[describe("Estimated size hint for pending blocks bundle state")]
-    pending_blocks_bundle_state_size: gauge,
+    #[describe("Approximate number of account and storage-slot change entries in pending blocks bundle state")]
+    pending_blocks_bundle_state_change_entries: gauge,
     #[describe("Number of flashblocks retained in pending blocks")]
     pending_blocks_flashblocks_count: gauge,
     #[describe("Number of active flashblock broadcast subscribers")]

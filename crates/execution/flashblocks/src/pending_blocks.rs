@@ -354,7 +354,8 @@ impl PendingBlocks {
     pub fn record_metrics(&self) {
         Metrics::pending_blocks_total_transactions().set(self.transactions.len() as f64);
         Metrics::pending_blocks_bundle_state_accounts().set(self.bundle_state.state.len() as f64);
-        Metrics::pending_blocks_bundle_state_size().set(self.bundle_state.state_size as f64);
+        Metrics::pending_blocks_bundle_state_change_entries()
+            .set(self.bundle_state.state_size as f64);
         Metrics::pending_blocks_flashblocks_count().set(self.flashblocks.len() as f64);
     }
 

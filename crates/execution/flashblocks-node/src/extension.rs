@@ -12,7 +12,7 @@ use base_node_core::BasePayloadValidatorBuilder;
 use base_node_runner::{BaseNodeExtension, FromExtensionConfig, NodeHooks};
 use reth_chain_state::CanonStateSubscriptions;
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
-use tracing::info;
+use tracing::{info, warn};
 
 /// Helper struct that wires the Flashblocks feature (canonical subscription and RPC) into the node builder.
 #[derive(Debug)]
@@ -66,10 +66,22 @@ impl BaseNodeExtension for FlashblocksExtension {
             let mut canonical_stream =
                 BroadcastStream::new(ctx.provider().subscribe_to_canonical_state());
             tokio::spawn(async move {
-                while let Some(Ok(notification)) = canonical_stream.next().await {
-                    let committed = notification.committed();
-                    for block in committed.blocks_iter() {
-                        state_for_canonical.on_canonical_block_received(block.clone()).await;
+                while let Some(result) = canonical_stream.next().await {
+                    match result {
+                        Ok(notification) => {
+                            let committed = notification.committed();
+                            for block in committed.blocks_iter() {
+                                state_for_canonical
+                                    .on_canonical_block_received(block.clone())
+                                    .await;
+                            }
+                        }
+                        Err(error) => {
+                            warn!(
+                                error = ?error,
+                                "canonical state subscription skipped notifications"
+                            );
+                        }
                     }
                 }
             });
