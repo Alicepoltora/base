@@ -47,6 +47,7 @@ use tokio::{
     time::sleep,
 };
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
+use tracing::warn;
 
 // The amount of time to wait (in milliseconds) after sending a new flashblock or canonical block
 // so it can be processed by the state processor
@@ -151,10 +152,20 @@ impl BaseNodeExtension for FlashblocksTestExtension {
             let mut canon_notify_stream =
                 BroadcastStream::new(ctx.provider().subscribe_to_canonical_state());
             tokio::spawn(async move {
-                while let Some(Ok(notification)) = canon_notify_stream.next().await {
-                    provider_for_notify
-                        .canonical_in_memory_state()
-                        .notify_canon_state(notification);
+                while let Some(result) = canon_notify_stream.next().await {
+                    match result {
+                        Ok(notification) => {
+                            provider_for_notify
+                                .canonical_in_memory_state()
+                                .notify_canon_state(notification);
+                        }
+                        Err(error) => {
+                            warn!(
+                                error = ?error,
+                                "test canonical state subscription skipped notifications"
+                            );
+                        }
+                    }
                 }
             });
 
@@ -164,10 +175,22 @@ impl BaseNodeExtension for FlashblocksTestExtension {
                 let mut canonical_stream =
                     BroadcastStream::new(ctx.provider().subscribe_to_canonical_state());
                 tokio::spawn(async move {
-                    while let Some(Ok(notification)) = canonical_stream.next().await {
-                        let committed = notification.committed();
-                        for block in committed.blocks_iter() {
-                            state_for_canonical.on_canonical_block_received(block.clone()).await;
+                    while let Some(result) = canonical_stream.next().await {
+                        match result {
+                            Ok(notification) => {
+                                let committed = notification.committed();
+                                for block in committed.blocks_iter() {
+                                    state_for_canonical
+                                        .on_canonical_block_received(block.clone())
+                                        .await;
+                                }
+                            }
+                            Err(error) => {
+                                warn!(
+                                    error = ?error,
+                                    "test canonical block subscription skipped notifications"
+                                );
+                            }
                         }
                     }
                 });
